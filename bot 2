@@ -1,0 +1,414 @@
+//+------------------------------------------------------------------+
+//|                re-sell.mq5 — Fixed-Entry SELL Bot                |
+//|  SELL-only fixed entry saved at attach (Bid), re-enters only    |
+//|  after a confirmed SL close and when price returns to the       |
+//|  exact level. Keeps original risk-management, prints for        |
+//|  monitoring, no lines.                                          |
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade\Trade.mqh>
+
+CTrade trade;
+
+//--- Inputs
+input double RiskPercent       = 0.5;   // % of account to risk per trade
+input double StopLossPips      = 1;     // Stop loss in pips
+input double TakeProfitPips    = 50;    // Take profit in pips
+input double MaxSpreadPips     = 0.8;   // max allowed spread in pips to allow trade
+
+//--- Small inputs
+input int    MagicNumber           = 123456; // magic number to tag deals
+input double EntryTolerancePoints  = 5;     // tolerance in points for "exact" match (0 = exact)
+
+//--- Globals
+datetime lastTradeTime = 0;             // Prevent duplicate rapid trades
+double   fixedEntryPrice = 0.0;         // saved Bid at attach
+bool     initialEntryPlaced = false;    // did we place the initial sell at attach
+bool     lastTradeStoppedBySL = false;  // set when last trade closed by SL
+int      adxHandle = INVALID_HANDLE;    // kept for parity (not used in logic)
+
+//+------------------------------------------------------------------+
+//| Helper: Get pip size correctly for any broker                    |
+//+------------------------------------------------------------------+
+double PipSize()
+{
+   return (_Digits == 5 || _Digits == 3) ? 10.0 * _Point : _Point;
+}
+
+//+------------------------------------------------------------------+
+//| EnsureStopLossPlaced - make sure position has SL, otherwise place|
+//+------------------------------------------------------------------+
+void EnsureStopLossPlaced(double desiredSL, double desiredTP)
+{
+   int maxRetries = 5;
+   int retryDelayMs = 200;
+
+   for(int attempt = 0; attempt < maxRetries; attempt++)
+   {
+      if(!PositionSelect(_Symbol))
+      {
+         Sleep(retryDelayMs);
+         continue;
+      }
+
+      long pos_magic = (long)PositionGetInteger(POSITION_MAGIC);
+      if(pos_magic != MagicNumber)
+      {
+         PrintFormat("⚠️ EnsureSL: Position found for %s but magic=%d (expected %d). Skipping SL enforcement.",
+                     _Symbol, (int)pos_magic, MagicNumber);
+         return;
+      }
+
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+
+      double eps = MathMax(_Point, PipSize() * 0.5);
+      if(currentSL > 0.0 && MathAbs(currentSL - desiredSL) <= eps)
+      {
+         PrintFormat("🔒 SL already present for %s: currentSL=%G desiredSL=%G (attempt %d).",
+                     _Symbol, currentSL, desiredSL, attempt+1);
+         return;
+      }
+
+      bool modified = trade.PositionModify(_Symbol, desiredSL, desiredTP);
+      if(modified)
+      {
+         PrintFormat("✅ SL/TP placed for %s (attempt %d). SL=%G TP=%G (Magic=%d).",
+                     _Symbol, attempt+1, desiredSL, desiredTP, MagicNumber);
+         return;
+      }
+      else
+      {
+         int err = GetLastError();
+         PrintFormat("❌ PositionModify failed for %s (attempt %d). Err=%d. Will retry.", _Symbol, attempt+1, err);
+         Sleep(retryDelayMs);
+      }
+   }
+
+   if(PositionSelect(_Symbol))
+   {
+      double finalSL = PositionGetDouble(POSITION_SL);
+      if(finalSL <= 0.0)
+         PrintFormat("⚠️ EnsureSL: after retries, position for %s still has no SL. Manual attention required (Magic=%d).", _Symbol, MagicNumber);
+      else
+         PrintFormat("ℹ️ EnsureSL: after retries, position for %s has SL=%G (Magic=%d).", _Symbol, finalSL, MagicNumber);
+   }
+   else
+   {
+      PrintFormat("⚠️ EnsureSL: no position present for %s after retries (maybe broker delayed).", _Symbol);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnInit                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   Print("🟡 Initializing re-sell (FixedEntry SELL) on ", _Symbol);
+
+   adxHandle = iADX(_Symbol, PERIOD_CURRENT, 14);
+   if(adxHandle == INVALID_HANDLE)
+      Print("⚠️ ADX handle not created (not required). Err=", GetLastError());
+   else
+      Print("ℹ️ ADX handle created (for parity).");
+
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(bid == 0.0)
+   {
+      Print("❌ Unable to read Bid at init. Initialization failed.");
+      return(INIT_FAILED);
+   }
+   fixedEntryPrice = NormalizeDouble(bid, _Digits);
+   PrintFormat("📌 Fixed entry price captured at attach (Bid) = %.*f  (Magic=%d)",
+               _Digits, fixedEntryPrice, MagicNumber);
+
+   initialEntryPlaced = false;
+   lastTradeStoppedBySL = false;
+
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| HasOpenTrade - robust single-position check                      |
+//+------------------------------------------------------------------+
+bool HasOpenTrade()
+{
+   return PositionSelect(_Symbol);
+}
+
+//+------------------------------------------------------------------+
+//| CalculateLot - same as buy bot                                    |
+//+------------------------------------------------------------------+
+double CalculateLot(double openPrice, double stopPriceForCalc, ENUM_ORDER_TYPE type, double riskMoney)
+{
+   double vol_min  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double vol_max  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double vol_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(vol_min <= 0 || vol_step <= 0) return(0.0);
+   if(riskMoney <= 0) return(0.0);
+
+   double price = (type == ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(price == 0.0) return(0.0);
+
+   double lot = vol_min;
+   double profit = 0.0;
+   int safety = 0;
+
+   while(true)
+   {
+      bool ok = OrderCalcProfit(type, _Symbol, lot, price, stopPriceForCalc, profit);
+      if(!ok) return(0.0);
+
+      double absLoss = MathAbs(profit);
+      if(absLoss >= riskMoney) break;
+
+      lot += vol_step;
+      safety++;
+      if(lot > vol_max - 1e-9 || safety > 100000)
+      {
+         lot = MathMin(lot, vol_max);
+         break;
+      }
+   }
+
+   double rounded = MathFloor(lot / vol_step) * vol_step;
+   rounded = MathMax(vol_min, MathMin(rounded, vol_max));
+
+   double finalProfit = 0.0;
+   bool ok_final = OrderCalcProfit(type, _Symbol, rounded, price, stopPriceForCalc, finalProfit);
+   if(!ok_final) return(0.0);
+
+   double finalAbsLoss = MathAbs(finalProfit);
+   while(finalAbsLoss > riskMoney + 1e-9 && rounded - vol_step >= vol_min)
+   {
+      rounded -= vol_step;
+      bool ok_retry = OrderCalcProfit(type, _Symbol, rounded, price, stopPriceForCalc, finalProfit);
+      if(!ok_retry) return(0.0);
+      finalAbsLoss = MathAbs(finalProfit);
+   }
+
+   if(rounded < vol_min) rounded = vol_min;
+   return(rounded);
+}
+
+//+------------------------------------------------------------------+
+//| IsPriceAtFixedEntry                                               |
+//+------------------------------------------------------------------+
+bool IsPriceAtFixedEntry()
+{
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(bid == 0.0) return(false);
+
+   if(EntryTolerancePoints <= 0.0)
+      return NormalizeDouble(bid, _Digits) == NormalizeDouble(fixedEntryPrice, _Digits);
+   else
+   {
+      double tol = EntryTolerancePoints * _Point;
+      return MathAbs(bid - fixedEntryPrice) <= tol + 1e-12;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnTradeTransaction - detect SL closes                             |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
+{
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal != 0)
+   {
+      ulong deal = trans.deal;
+      if(HistoryDealSelect(deal))
+      {
+         string dsym = HistoryDealGetString(deal, DEAL_SYMBOL);
+         long dreason = HistoryDealGetInteger(deal, DEAL_REASON);
+         long dmagic  = HistoryDealGetInteger(deal, DEAL_MAGIC);
+
+         if(dsym == _Symbol && dmagic == MagicNumber)
+         {
+            if(dreason == DEAL_REASON_SL)
+            {
+               lastTradeStoppedBySL = true;
+               PrintFormat("🛑 Detected SL close (deal=%I64u) for %s (magic=%d). Will allow re-entry when price returns to %.*f",
+                           deal, dsym, (int)dmagic, _Digits, fixedEntryPrice);
+            }
+            else
+            {
+               PrintFormat("ℹ️ Deal added (deal=%I64u) for %s reason=%d magic=%d (not SL).", deal, dsym, (int)dreason, (int)dmagic);
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnTick                                                            |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   if(TimeCurrent() == lastTradeTime)
+      return;
+   if(HasOpenTrade())
+      return;
+
+   double pipSize = PipSize();
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask == 0.0 || bid == 0.0) return;
+
+   double spreadPips = (ask - bid) / pipSize;
+   if(spreadPips > MaxSpreadPips)
+   {
+      PrintFormat("❌ Spread too high: %G pips (max allowed %G). Skipping tick.", spreadPips, MaxSpreadPips);
+      return;
+   }
+
+   // -----------------------
+   // INITIAL SELL (one-time)
+   // -----------------------
+   if(!initialEntryPlaced)
+   {
+      PrintFormat("🔔 Attempting INITIAL SELL at attach. FixedEntry=%.*f | CurrentBid=%.*f | Spread=%G pips",
+                  _Digits, fixedEntryPrice, _Digits, bid, spreadPips);
+
+      ENUM_ORDER_TYPE orderType = ORDER_TYPE_SELL;
+      double openPriceActual = bid;
+      double stopPriceToPlace = openPriceActual + StopLossPips * pipSize; // SL above for sell
+      double tpPrice = openPriceActual - TakeProfitPips * pipSize;         // TP below for sell
+      double stopPriceForCalc = stopPriceToPlace;
+
+      long stop_level_points = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      if(stop_level_points < 0) stop_level_points = 0;
+      double stop_level_price = stop_level_points * _Point;
+      double sl_distance = MathAbs(stopPriceToPlace - openPriceActual);
+      if(sl_distance < stop_level_price - 0.0000001)
+      {
+         PrintFormat("❌ Stop loss too close for initial entry: %G (broker min: %G). Aborting.", sl_distance, stop_level_price);
+         return;
+      }
+
+      double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+      double riskMoney = balance * RiskPercent / 100.0;
+      double lot = CalculateLot(openPriceActual, stopPriceForCalc, orderType, riskMoney);
+      if(lot <= 0.0) return;
+
+      double actualProfit = 0.0;
+      if(!OrderCalcProfit(orderType, _Symbol, lot, bid, stopPriceToPlace, actualProfit)) return;
+      double actualAbsLoss = MathAbs(actualProfit);
+      double actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+
+      double vol_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+      double vol_min  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+      int safety_reduce = 0;
+      while(actualRiskPercent > RiskPercent + 1e-9 && lot - vol_step >= vol_min && safety_reduce < 1000)
+      {
+         lot -= vol_step;
+         if(!OrderCalcProfit(orderType, _Symbol, lot, bid, stopPriceToPlace, actualProfit)) return;
+         actualAbsLoss = MathAbs(actualProfit);
+         actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+         safety_reduce++;
+      }
+
+      PrintFormat("[RISK CHECK INITIAL] Lot: %.2f | $Risk: %.2f | Risk%%: %.3f%% | Target%%: %.3f%%",
+                  lot, actualAbsLoss, actualRiskPercent, RiskPercent);
+
+      if(actualRiskPercent > RiskPercent + 1e-9) return;
+
+      trade.SetExpertMagicNumber(MagicNumber);
+      bool placed = trade.Sell(lot, _Symbol, 0.0, stopPriceToPlace, tpPrice, "FixedEntry_INITIAL_SELL");
+      if(placed)
+      {
+         lastTradeTime = TimeCurrent();
+         initialEntryPlaced = true;
+         lastTradeStoppedBySL = false;
+         PrintFormat("✅ Initial SELL placed. Lot: %.2f | SL: %G | TP: %G | FixedEntry: %.*f",
+                     lot, stopPriceToPlace, tpPrice, _Digits, fixedEntryPrice);
+         EnsureStopLossPlaced(stopPriceToPlace, tpPrice);
+      }
+      else
+      {
+         int err = GetLastError();
+         PrintFormat("❌ Initial SELL placement FAILED. Error: %d. Will allow retry later.", err);
+      }
+      return;
+   }
+
+   // -----------------------
+   // RE-ENTRY (after SL close)
+   // -----------------------
+   if(initialEntryPlaced && !HasOpenTrade())
+   {
+      if(!lastTradeStoppedBySL) return;
+      if(IsPriceAtFixedEntry())
+      {
+         PrintFormat("🔁 Price returned to fixed entry: Bid=%.*f matches FixedEntry=%.*f (tol pts=%G). Preparing re-entry...",
+                     _Digits, bid, _Digits, fixedEntryPrice, EntryTolerancePoints);
+
+         ENUM_ORDER_TYPE orderType = ORDER_TYPE_SELL;
+         double openPriceActual = bid;
+         double stopPriceToPlace = openPriceActual + StopLossPips * pipSize;
+         double tpPrice = openPriceActual - TakeProfitPips * pipSize;
+         double stopPriceForCalc = stopPriceToPlace;
+
+         long stop_level_points = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+         if(stop_level_points < 0) stop_level_points = 0;
+         double stop_level_price = stop_level_points * _Point;
+         double sl_distance = MathAbs(stopPriceToPlace - openPriceActual);
+         if(sl_distance < stop_level_price - 0.0000001) return;
+
+         double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+         double riskMoney = balance * RiskPercent / 100.0;
+         double lot = CalculateLot(openPriceActual, stopPriceForCalc, orderType, riskMoney);
+         if(lot <= 0.0) return;
+
+         double actualProfit = 0.0;
+         if(!OrderCalcProfit(orderType, _Symbol, lot, bid, stopPriceToPlace, actualProfit)) return;
+         double actualAbsLoss = MathAbs(actualProfit);
+         double actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+
+         double vol_step2 = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+         double vol_min2  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+         int safety_reduce2 = 0;
+         while(actualRiskPercent > RiskPercent + 1e-9 && lot - vol_step2 >= vol_min2 && safety_reduce2 < 1000)
+         {
+            lot -= vol_step2;
+            if(!OrderCalcProfit(orderType, _Symbol, lot, bid, stopPriceToPlace, actualProfit)) return;
+            actualAbsLoss = MathAbs(actualProfit);
+            actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+            safety_reduce2++;
+         }
+
+         PrintFormat("[RISK CHECK REENTRY] Lot: %.2f | $Risk: %.2f | Risk%%: %.3f%% | Target%%: %.3f%%",
+                     lot, actualAbsLoss, actualRiskPercent, RiskPercent);
+
+         if(actualRiskPercent > RiskPercent + 1e-9) return;
+
+         trade.SetExpertMagicNumber(MagicNumber);
+         bool placed2 = trade.Sell(lot, _Symbol, 0.0, stopPriceToPlace, tpPrice, "FixedEntry_REENTRY_SELL");
+         if(placed2)
+         {
+            lastTradeTime = TimeCurrent();
+            lastTradeStoppedBySL = false;
+            PrintFormat("✅ Re-entry SELL placed. Lot: %.2f | SL: %G | TP: %G | FixedEntry: %.*f",
+                        lot, stopPriceToPlace, tpPrice, _Digits, fixedEntryPrice);
+            EnsureStopLossPlaced(stopPriceToPlace, tpPrice);
+         }
+         else
+         {
+            int err = GetLastError();
+            PrintFormat("❌ Re-entry SELL placement FAILED. Error: %d.", err);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnDeinit                                                         |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(adxHandle != INVALID_HANDLE)
+      IndicatorRelease(adxHandle);
+   Print("🟣 re-sell EA deinitialized.");
+}
+//+------------------------------------------------------------------+
